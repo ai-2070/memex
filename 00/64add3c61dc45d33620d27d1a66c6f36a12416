@@ -1,0 +1,24 @@
+package.json
+  s_05993cb3c8142b::t_313ac4bd15ea28 40-41
+.github/workflows/release.yml
+  s_05993cb3c8142b::t_313ac4bd15ea28 20
+.github/workflows/ci.yml
+  s_05993cb3c8142b::t_25d3806933204d 15
+  s_05993cb3c8142b::t_4c79ce3e6caa61 13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0064add3c61dc45d33620d27d1a66c6f36a12416",
+  "prompts": {},
+  "sessions": {
+    "s_05993cb3c8142b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "528ee4d9-9779-41c2-9eb4-d45b79b5ab94",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
