@@ -534,7 +534,7 @@ Same cost semantics as `getItemsByBudget`: `costFn` may return `0` (free items a
 
 ### filterContradictions(state, scored)
 
-Removes superseded items (losers of resolved contradictions). For unresolved contradictions, keeps only the higher-scoring side. Use when you want a clean, non-contradictory result set.
+Removes superseded items (losers of resolved contradictions). For unresolved contradictions, keeps only the higher-scoring side (negative scores are compared normally). Self-CONTRADICTS edges are ignored, as in `surfaceContradictions`. Use when you want a clean, non-contradictory result set.
 
 ### surfaceContradictions(state, scored)
 
@@ -567,7 +567,7 @@ interface DiversityOptions {
 
 ### getSupportTree(state, itemId)
 
-Recursively walks `parents` to build a full provenance tree. Handles cycles and missing parents.
+Recursively walks `parents` to build a full provenance tree. Handles cycles (a parent already on the current path becomes a leaf) and missing parents. A shared ancestor keeps its full subtree on every branch; the same `SupportNode` object may be reused.
 
 ```ts
 interface SupportNode {

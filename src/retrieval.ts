@@ -18,7 +18,10 @@ export interface SupportNode {
 
 /**
  * Build the full provenance tree for an item.
- * Recursively walks `parents`, deduplicating on cycles.
+ * Recursively walks `parents`. A parent that is already on the current path
+ * (a cycle) is emitted as a leaf with `parents: []`. Shared ancestors (e.g. a
+ * diamond) keep their full subtree on every branch; finished nodes are
+ * memoized, so the same `SupportNode` object may appear more than once.
  */
 export function getSupportTree(
   state: GraphState,
@@ -27,13 +30,16 @@ export function getSupportTree(
   const item = state.items.get(itemId);
   if (!item) return null;
 
-  const visited = new Set<string>();
+  const onPath = new Set<string>();
+  const done = new Map<string, SupportNode>();
 
   function walk(id: string): SupportNode | null {
     const current = state.items.get(id);
     if (!current) return null;
-    if (visited.has(id)) return { item: current, parents: [] };
-    visited.add(id);
+    const memo = done.get(id);
+    if (memo) return memo;
+    if (onPath.has(id)) return { item: current, parents: [] };
+    onPath.add(id);
 
     const parentNodes: SupportNode[] = [];
     if (current.parents) {
@@ -42,7 +48,10 @@ export function getSupportTree(
         if (node) parentNodes.push(node);
       }
     }
-    return { item: current, parents: parentNodes };
+    onPath.delete(id);
+    const node = { item: current, parents: parentNodes };
+    done.set(id, node);
+    return node;
   }
 
   return walk(itemId);
@@ -107,55 +116,46 @@ export function filterContradictions(
   // remove superseded items
   let filtered = scored.filter((s) => !superseded.has(s.item.id));
 
-  // for unresolved contradictions, keep the higher-scoring side
+  // for unresolved contradictions, keep the higher-scoring side.
+  // Self-edges (a CONTRADICTS a) have no "other side" and are ignored, matching
+  // surfaceContradictions.
   const contradictEdges = getEdges(state, {
     kind: "CONTRADICTS",
     active_only: true,
-  });
+  }).filter((e) => e.from !== e.to);
   if (contradictEdges.length > 0) {
     const scoreMap = new Map<string, number>();
     for (const entry of filtered) {
       scoreMap.set(entry.item.id, entry.score);
     }
+    // Items not in the result set sort last. Scores may be negative (negative
+    // weights are allowed), so membership is checked with `has`, not a sentinel.
+    const scoreOf = (id: string) => scoreMap.get(id) ?? -Infinity;
 
     // Sort contradiction edges deterministically: highest max-score pair first,
     // then by min-score descending, then by edge_id for absolute stability.
     contradictEdges.sort((a, b) => {
-      const maxA = Math.max(
-        scoreMap.get(a.from) ?? -1,
-        scoreMap.get(a.to) ?? -1,
-      );
-      const maxB = Math.max(
-        scoreMap.get(b.from) ?? -1,
-        scoreMap.get(b.to) ?? -1,
-      );
-      if (maxA !== maxB) return maxB - maxA;
-      const minA = Math.min(
-        scoreMap.get(a.from) ?? -1,
-        scoreMap.get(a.to) ?? -1,
-      );
-      const minB = Math.min(
-        scoreMap.get(b.from) ?? -1,
-        scoreMap.get(b.to) ?? -1,
-      );
-      if (minA !== minB) return minB - minA;
+      const maxA = Math.max(scoreOf(a.from), scoreOf(a.to));
+      const maxB = Math.max(scoreOf(b.from), scoreOf(b.to));
+      if (maxA !== maxB) return maxB > maxA ? 1 : -1;
+      const minA = Math.min(scoreOf(a.from), scoreOf(a.to));
+      const minB = Math.min(scoreOf(b.from), scoreOf(b.to));
+      if (minA !== minB) return minB > minA ? 1 : -1;
       return a.edge_id < b.edge_id ? -1 : 1;
     });
 
     const excluded = new Set<string>();
     for (const edge of contradictEdges) {
       if (excluded.has(edge.from) || excluded.has(edge.to)) continue;
+      if (!scoreMap.has(edge.from) || !scoreMap.has(edge.to)) continue;
 
-      const scoreA = scoreMap.get(edge.from) ?? -1;
-      const scoreB = scoreMap.get(edge.to) ?? -1;
-
-      if (scoreA >= 0 && scoreB >= 0) {
-        if (scoreA !== scoreB) {
-          excluded.add(scoreA > scoreB ? edge.to : edge.from);
-        } else {
-          // deterministic tiebreak: exclude the lexicographically larger id
-          excluded.add(edge.from < edge.to ? edge.to : edge.from);
-        }
+      const scoreA = scoreMap.get(edge.from)!;
+      const scoreB = scoreMap.get(edge.to)!;
+      if (scoreA !== scoreB) {
+        excluded.add(scoreA > scoreB ? edge.to : edge.from);
+      } else {
+        // deterministic tiebreak: exclude the lexicographically larger id
+        excluded.add(edge.from < edge.to ? edge.to : edge.from);
       }
     }
 

@@ -6,6 +6,44 @@ import {
   InvalidTaskTransitionError,
 } from "../src/task.js";
 import type { TaskCommand, TaskState } from "../src/task.js";
+import { createGraphState } from "../src/graph.js";
+import { createMemoryItem } from "../src/helpers.js";
+import { applyCommand } from "../src/reducer.js";
+import { markContradiction } from "../src/integrity.js";
+import {
+  filterContradictions,
+  getSupportTree,
+  smartRetrieve,
+} from "../src/retrieval.js";
+import type {
+  GraphState,
+  MemoryItem,
+  ScoredItem,
+  SupportNode,
+} from "../src/index.js";
+
+const mkItem = (id: string, overrides: Partial<MemoryItem> = {}): MemoryItem =>
+  createMemoryItem({
+    id,
+    scope: "test",
+    kind: "observation",
+    content: {},
+    author: "agent:a",
+    source_kind: "observed",
+    authority: 0.5,
+    ...overrides,
+  });
+
+const stateWith = (items: MemoryItem[]): GraphState => {
+  let state = createGraphState();
+  for (const item of items) {
+    state = applyCommand(state, { type: "memory.create", item }).state;
+  }
+  return state;
+};
+
+const scoredOf = (items: MemoryItem[], scores: number[]): ScoredItem[] =>
+  items.map((item, i) => ({ item, score: scores[i] }));
 
 // ---------------------------------------------------------------------------
 // Task lifecycle: retryable flag and stale error
@@ -74,5 +112,95 @@ describe("bugfix-review: task retryable / error lifecycle", () => {
     }).state.tasks.get("t1")!;
     expect(done.status).toBe("completed");
     expect("error" in done).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Contradiction filtering
+// ---------------------------------------------------------------------------
+
+describe("bugfix-review: filterContradictions edge cases", () => {
+  it("keeps an item whose only contradiction is a self-edge", () => {
+    let state = stateWith([mkItem("a"), mkItem("b")]);
+    state = markContradiction(state, "a", "a", "sys").state;
+
+    const opts = { budget: 100, costFn: () => 1, weights: { authority: 1 } };
+    const filtered = smartRetrieve(state, {
+      ...opts,
+      contradictions: "filter",
+    }).map((s) => s.item.id);
+    const surfaced = smartRetrieve(state, {
+      ...opts,
+      contradictions: "surface",
+    }).map((s) => s.item.id);
+
+    expect(filtered.sort()).toEqual(["a", "b"]);
+    expect(filtered.sort()).toEqual(surfaced.sort());
+  });
+
+  it("collapses contradictions between negatively scored items", () => {
+    const a = mkItem("a");
+    const b = mkItem("b");
+    let state = stateWith([a, b]);
+    state = markContradiction(state, "a", "b", "sys").state;
+
+    const result = filterContradictions(state, scoredOf([a, b], [-0.2, -0.8]));
+    expect(result.map((s) => s.item.id)).toEqual(["a"]);
+  });
+
+  it("collapses contradictions under negative weights via smartRetrieve", () => {
+    let state = stateWith([
+      mkItem("a", { authority: 0.2 }),
+      mkItem("b", { authority: 0.8 }),
+    ]);
+    state = markContradiction(state, "a", "b", "sys").state;
+
+    const result = smartRetrieve(state, {
+      budget: 100,
+      costFn: () => 1,
+      weights: { authority: -1 },
+      contradictions: "filter",
+    });
+    expect(result.map((s) => s.item.id)).toEqual(["a"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Support tree
+// ---------------------------------------------------------------------------
+
+describe("bugfix-review: getSupportTree shared ancestors", () => {
+  const ids = (node: SupportNode): unknown => ({
+    id: node.item.id,
+    parents: node.parents.map(ids),
+  });
+
+  it("keeps the full subtree of a shared ancestor on every branch", () => {
+    const state = stateWith([
+      mkItem("g"),
+      mkItem("r", { parents: ["g"] }),
+      mkItem("a", { parents: ["r"] }),
+      mkItem("b", { parents: ["r"] }),
+      mkItem("c", { parents: ["a", "b"] }),
+    ]);
+    const rSubtree = { id: "r", parents: [{ id: "g", parents: [] }] };
+    expect(ids(getSupportTree(state, "c")!)).toEqual({
+      id: "c",
+      parents: [
+        { id: "a", parents: [rSubtree] },
+        { id: "b", parents: [rSubtree] },
+      ],
+    });
+  });
+
+  it("still terminates on cycles", () => {
+    const state = stateWith([
+      mkItem("x", { parents: ["y"] }),
+      mkItem("y", { parents: ["x"] }),
+    ]);
+    expect(ids(getSupportTree(state, "x")!)).toEqual({
+      id: "x",
+      parents: [{ id: "y", parents: [{ id: "x", parents: [] }] }],
+    });
   });
 });
