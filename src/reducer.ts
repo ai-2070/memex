@@ -11,6 +11,18 @@ import {
   DuplicateMemoryError,
   DuplicateEdgeError,
 } from "./errors.js";
+import { validateScore } from "./helpers.js";
+
+export function validateItemScores(item: Partial<MemoryItem>): void {
+  validateScore(item.authority, "authority");
+  validateScore(item.conviction, "conviction");
+  validateScore(item.importance, "importance");
+}
+
+export function validateEdgeScores(edge: Partial<Edge>): void {
+  validateScore(edge.authority, "authority");
+  validateScore(edge.weight, "weight");
+}
 
 function stripUndefined<T extends Record<string, unknown>>(obj: T): Partial<T> {
   const result: Record<string, unknown> = {};
@@ -88,6 +100,7 @@ export function applyCommandInPlace(
       if (items.has(cmd.item.id)) {
         throw new DuplicateMemoryError(cmd.item.id);
       }
+      validateItemScores(cmd.item);
       items.set(cmd.item.id, cmd.item);
       return [
         {
@@ -104,6 +117,7 @@ export function applyCommandInPlace(
       if (!existing) {
         throw new MemoryNotFoundError(cmd.item_id);
       }
+      validateItemScores(cmd.partial);
       const merged = mergeItem(existing, cmd.partial);
       items.set(cmd.item_id, merged);
       return [
@@ -150,6 +164,7 @@ export function applyCommandInPlace(
       if (edges.has(cmd.edge.edge_id)) {
         throw new DuplicateEdgeError(cmd.edge.edge_id);
       }
+      validateEdgeScores(cmd.edge);
       edges.set(cmd.edge.edge_id, cmd.edge);
       return [
         {
@@ -166,6 +181,7 @@ export function applyCommandInPlace(
       if (!existing) {
         throw new EdgeNotFoundError(cmd.edge_id);
       }
+      validateEdgeScores(cmd.partial);
       const merged = mergeEdge(existing, cmd.partial);
       edges.set(cmd.edge_id, merged);
       return [
@@ -193,6 +209,11 @@ export function applyCommandInPlace(
         },
       ];
     }
+
+    default:
+      throw new Error(
+        `Unknown memory command type: ${JSON.stringify((cmd as { type?: unknown }).type)}`,
+      );
   }
 }
 

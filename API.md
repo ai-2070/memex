@@ -32,6 +32,8 @@ interface MemoryItem {
 }
 ```
 
+`authority`, `conviction` and `importance` (and an edge's `authority` and `weight`) must be in 0..1. `createMemoryItem`, `createEdge`, and the `memory.create` / `memory.update` / `edge.create` / `edge.update` commands throw `RangeError` for values outside that range, including `NaN`.
+
 **`kind`** — what the item is:
 
 | Kind | Meaning |
@@ -285,7 +287,7 @@ Used in both filters (exclude decayed items) and scoring (decay-adjusted ranking
 
 ```ts
 interface DecayConfig {
-  rate: number;                  // 0..1 — how much to decay per interval
+  rate: number;                  // 0..1 — how much to decay per interval (outside 0..1 throws RangeError)
   interval: "hour" | "day" | "week";
   type: "exponential" | "linear" | "step";
 }
@@ -534,7 +536,7 @@ Same cost semantics as `getItemsByBudget`: `costFn` may return `0` (free items a
 
 ### filterContradictions(state, scored)
 
-Removes superseded items (losers of resolved contradictions). For unresolved contradictions, keeps only the higher-scoring side. Use when you want a clean, non-contradictory result set.
+Removes superseded items (losers of resolved contradictions). For unresolved contradictions, keeps only the higher-scoring side (negative scores are compared normally). Self-CONTRADICTS edges are ignored, as in `surfaceContradictions`. Use when you want a clean, non-contradictory result set.
 
 ### surfaceContradictions(state, scored)
 
@@ -567,7 +569,7 @@ interface DiversityOptions {
 
 ### getSupportTree(state, itemId)
 
-Recursively walks `parents` to build a full provenance tree. Handles cycles and missing parents.
+Recursively walks `parents` to build a full provenance tree. Handles cycles (a parent already on the current path becomes a leaf) and missing parents. A shared ancestor keeps its full subtree on every branch; the same `SupportNode` object may be reused.
 
 ```ts
 interface SupportNode {
@@ -980,7 +982,7 @@ const { state, events } = applyTaskCommand(state, { type: "task.create", task })
 | `task.fail` | running | failed | `task.failed` |
 | `task.cancel` | pending, running, failed | cancelled | `task.cancelled` |
 
-`task.start` increments `attempt` and optionally sets `agent_id`. `task.fail` → `task.start` is a retry. Invalid transitions throw `InvalidTaskTransitionError`.
+`task.start` increments `attempt`, optionally sets `agent_id`, and clears `error` and `retryable` from the previous attempt. `task.fail` → `task.start` is a retry, unless the failure was recorded with `retryable: false`, which makes it permanent. `task.complete` also clears `error`. Invalid transitions throw `InvalidTaskTransitionError`.
 
 All lifecycle events have `namespace: "task"`.
 
@@ -1110,7 +1112,7 @@ interface ExportOptions {
   intent_ids?: string[];
   task_ids?: string[];
   include_parents?: boolean;          // walk parents up-graph
-  include_children?: boolean;         // walk dependents down-graph
+  include_children?: boolean;         // walk dependents of memory_ids down-graph (not of added parents)
   include_aliases?: boolean;          // include ALIAS groups
   include_related_tasks?: boolean;
   include_related_intents?: boolean;
@@ -1139,7 +1141,7 @@ const json = JSON.stringify(slice);
 
 ### importSlice(memState, intentState, taskState, slice, options?)
 
-Import a slice into existing state. Default: skip existing ids, never overwrite. With `skipExistingIds: false`, existing entities are updated in place (reported in `report.updated`).
+Import a slice into existing state. Default: skip existing ids, never overwrite. With `skipExistingIds: false`, the incoming copy replaces the existing entity entirely, including clearing fields it no longer has (reported in `report.updated`). If a slice lists the same id more than once, only the first copy is imported; later copies are reported as `skipped` (identical) or `conflicts` (different).
 
 ```ts
 interface ImportOptions {
@@ -1184,15 +1186,15 @@ const result2 = importSlice(mem, intents, tasks, slice, {
 | Scenario | `skipExisting` | `shallowCompare` | `reId` | Result |
 |----------|---------------|-----------------|--------|--------|
 | ID doesn't exist | — | — | — | Created |
-| ID exists | false | — | — | Updated in place |
+| ID exists | false | — | — | Replaced by the incoming copy |
 | ID exists, no compare | true | false | — | Skipped |
 | ID exists, same content | true | true | — | Skipped |
 | ID exists, different content | true | true | false | Conflict (reported, not imported) |
 | ID exists, different content | true | true | true | New id minted, imported as separate entity |
 
-When `reIdOnDifference` is true, all internal references (`parents`, `Edge.from/to`, `intent_id`, `input/output_memory_ids`, `root_memory_ids`) are rewritten to the new ids. The original entity is not touched or linked.
+When `reIdOnDifference` is true, all internal references (`parents`, `Edge.from/to`, `intent_id`, `input/output_memory_ids`, `root_memory_ids`) are rewritten to the new ids. The original entity is not touched or linked. A slice edge that already exists identically in the destination but touches a re-id'd memory is also copied onto the new id, so the re-id'd memory keeps all its slice edges.
 
-**Re-id timestamp preservation:** new ids are generated at +1ms from the original entity's timestamp (extracted from the uuidv7), not from `Date.now()`. This preserves temporal ordering — decay scoring and recency sort are unaffected. If the +1ms id also collides, it increments by another 1ms until a free slot is found.
+**Re-id timestamp preservation:** new ids are generated at +1ms from the original entity's timestamp (extracted from the uuidv7), not from `Date.now()`. This preserves temporal ordering — decay scoring and recency sort are unaffected. If the +1ms id also collides, it increments by another 1ms until a free slot is found. A memory whose id is not a UUIDv7 uses its `created_at`; if it has neither, the import throws. Edges, intents and tasks have no timestamp field, so a non-UUIDv7 id is re-id'd from the current time.
 
 ## Validation (Zod Schemas)
 

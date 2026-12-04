@@ -458,6 +458,7 @@ export const TaskSchema: z.ZodType<Task> = z.object({
   context: z.record(z.string(), z.unknown()).optional(),
   result: z.record(z.string(), z.unknown()).optional(),
   error: z.string().optional(),
+  retryable: z.boolean().optional(),
 
   input_memory_ids: z.array(z.string()).optional(),
   output_memory_ids: z.array(z.string()).optional(),
