@@ -10,15 +10,24 @@ import { createGraphState } from "../src/graph.js";
 import { createEdge, createMemoryItem } from "../src/helpers.js";
 import { applyCommand } from "../src/reducer.js";
 import { markContradiction } from "../src/integrity.js";
-import { getScoredItems } from "../src/query.js";
+import { extractTimestamp, getScoredItems } from "../src/query.js";
 import { replayCommands } from "../src/replay.js";
-import { applyIntentCommand, createIntentState } from "../src/intent.js";
+import {
+  applyIntentCommand,
+  createIntent,
+  createIntentState,
+} from "../src/intent.js";
+import { exportSlice, importSlice } from "../src/transplant.js";
+import type { MemexExport } from "../src/transplant.js";
+import { getAliasGroup, markAlias } from "../src/integrity.js";
+import { UUID } from "uuidv7";
 import {
   filterContradictions,
   getSupportTree,
   smartRetrieve,
 } from "../src/retrieval.js";
 import type {
+  Edge,
   GraphState,
   MemoryCommand,
   MemoryItem,
@@ -338,5 +347,252 @@ describe("bugfix-review: decay rate validation", () => {
         }),
       ).toThrow(RangeError);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Transplant: export / import
+// ---------------------------------------------------------------------------
+
+const mkEdge = (edge_id: string, from: string, to: string): Edge => ({
+  edge_id,
+  from,
+  to,
+  kind: "SUPPORTS",
+  author: "sys",
+  source_kind: "derived_deterministic",
+  authority: 0.8,
+  active: true,
+});
+
+const mkIntent = (id: string, parent_id?: string) =>
+  createIntent({ id, label: id, priority: 0.5, owner: "user:a", parent_id });
+
+const emptySlice = (): MemexExport => ({
+  memories: [],
+  edges: [],
+  intents: [],
+  tasks: [],
+});
+
+const reIdOpts = { shallowCompareExisting: true, reIdOnDifference: true };
+
+describe("bugfix-review: exportSlice walks", () => {
+  it("include_parents + include_children returns lineage, not siblings", () => {
+    const state = stateWith([
+      mkItem("root"),
+      mkItem("x", { parents: ["root"] }),
+      mkItem("y1", { parents: ["root"] }),
+      mkItem("y2", { parents: ["root"] }),
+      mkItem("xc", { parents: ["x"] }),
+    ]);
+    const slice = exportSlice(state, createIntentState(), createTaskState(), {
+      memory_ids: ["x"],
+      include_parents: true,
+      include_children: true,
+    });
+    expect(slice.memories.map((m) => m.id).sort()).toEqual(["root", "x", "xc"]);
+  });
+
+  it("include_aliases still follows ALIAS edges in both directions", () => {
+    let state = stateWith([mkItem("a"), mkItem("b"), mkItem("c")]);
+    state = markAlias(state, "a", "b", "sys").state;
+    state = applyCommand(state, {
+      type: "edge.create",
+      edge: { ...mkEdge("e-cb", "c", "b"), kind: "ALIAS" },
+    }).state;
+    const slice = exportSlice(state, createIntentState(), createTaskState(), {
+      memory_ids: ["a"],
+      include_aliases: true,
+    });
+    expect(slice.memories.map((m) => m.id).sort()).toEqual(["a", "b", "c"]);
+    expect(
+      getAliasGroup(state, "a")
+        .map((m) => m.id)
+        .sort(),
+    ).toEqual(["a", "b"]);
+  });
+});
+
+describe("bugfix-review: importSlice re-id", () => {
+  it("re-ids intents and edges with non-UUIDv7 ids instead of throwing", () => {
+    const mem = applyCommand(stateWith([mkItem("a"), mkItem("b")]), {
+      type: "edge.create",
+      edge: mkEdge("e1", "a", "b"),
+    }).state;
+    const intents = applyIntentCommand(createIntentState(), {
+      type: "intent.create",
+      intent: mkIntent("intent-1"),
+    }).state;
+
+    const slice = {
+      ...emptySlice(),
+      edges: [{ ...mkEdge("e1", "a", "b"), weight: 0.3 }],
+      intents: [{ ...mkIntent("intent-1"), label: "different" }],
+    };
+    const { report, intentState, memState } = importSlice(
+      mem,
+      intents,
+      createTaskState(),
+      slice,
+      reIdOpts,
+    );
+    expect(report.created.intents).toHaveLength(1);
+    expect(report.created.edges).toHaveLength(1);
+    expect(intentState.intents.get(report.created.intents[0])!.label).toBe(
+      "different",
+    );
+    expect(memState.edges.get(report.created.edges[0])!.weight).toBe(0.3);
+  });
+
+  it("re-id produces a valid UUIDv7 from a fractional created_at", () => {
+    const createdAt = 1700000000000.5;
+    const mem = stateWith([mkItem("custom", { created_at: createdAt })]);
+    const slice = {
+      ...emptySlice(),
+      memories: [mkItem("custom", { created_at: createdAt, authority: 0.1 })],
+    };
+    const { report } = importSlice(
+      mem,
+      createIntentState(),
+      createTaskState(),
+      slice,
+      reIdOpts,
+    );
+    const newId = report.created.memories[0];
+    expect(() => UUID.parse(newId)).not.toThrow();
+    expect(extractTimestamp(newId)).toBe(1700000000001);
+  });
+
+  it("a repeated id inside one slice never creates an undefined key", () => {
+    const slice = {
+      ...emptySlice(),
+      memories: [
+        mkItem("m1", { content: { a: 1 } }),
+        mkItem("m1", { content: { a: 2 } }),
+      ],
+      intents: [mkIntent("i1"), { ...mkIntent("i1"), label: "other" }],
+      tasks: [
+        createTask({ id: "t1", intent_id: "i1", action: "x", priority: 0.5 }),
+        createTask({ id: "t1", intent_id: "i1", action: "y", priority: 0.5 }),
+      ],
+    };
+    const { memState, intentState, taskState, report } = importSlice(
+      createGraphState(),
+      createIntentState(),
+      createTaskState(),
+      slice,
+      reIdOpts,
+    );
+    expect([...memState.items.keys()]).toEqual(["m1"]);
+    expect(memState.items.get("m1")!.content).toEqual({ a: 1 });
+    expect([...intentState.intents.keys()]).toEqual(["i1"]);
+    expect([...taskState.tasks.keys()]).toEqual(["t1"]);
+    expect(report.created.memories).toEqual(["m1"]);
+    expect(report.conflicts.memories).toEqual(["m1"]);
+    expect(report.conflicts.intents).toEqual(["i1"]);
+    expect(report.conflicts.tasks).toEqual(["t1"]);
+  });
+
+  it("a re-id'd memory keeps edges that already exist identically", () => {
+    const m1 = mkItem("m1", { authority: 0.9 });
+    const m2 = mkItem("m2");
+    const e1 = mkEdge("e1", "m1", "m2");
+    const mem = applyCommand(stateWith([m1, m2]), {
+      type: "edge.create",
+      edge: e1,
+    }).state;
+
+    const slice = {
+      ...emptySlice(),
+      memories: [{ ...m1, authority: 0.1 }, m2],
+      edges: [e1],
+    };
+    const { memState, report } = importSlice(
+      mem,
+      createIntentState(),
+      createTaskState(),
+      slice,
+      reIdOpts,
+    );
+    const newM1 = report.created.memories[0];
+    expect(newM1).not.toBe("m1");
+    const newEdges = [...memState.edges.values()].filter(
+      (e) => e.from === newM1,
+    );
+    expect(newEdges).toHaveLength(1);
+    expect(newEdges[0].to).toBe("m2");
+    // the destination's own edge is untouched
+    expect(memState.edges.get("e1")).toEqual(e1);
+  });
+});
+
+describe("bugfix-review: importSlice overwrite replaces", () => {
+  it("skipExistingIds: false replaces memories, edges, intents and tasks", () => {
+    const mem = applyCommand(
+      stateWith([
+        mkItem("m1", { content: { a: 1, stale: true }, importance: 0.9 }),
+        mkItem("m2"),
+      ]),
+      { type: "edge.create", edge: { ...mkEdge("e1", "m1", "m2"), weight: 1 } },
+    ).state;
+    let intents = createIntentState();
+    for (const intent of [mkIntent("p"), mkIntent("i1", "p")]) {
+      intents = applyIntentCommand(intents, {
+        type: "intent.create",
+        intent,
+      }).state;
+    }
+    let tasks = createTaskState();
+    for (const task of [
+      createTask({ id: "tp", intent_id: "i1", action: "x", priority: 0.5 }),
+      createTask({
+        id: "t1",
+        intent_id: "i1",
+        action: "x",
+        priority: 0.5,
+        parent_id: "tp",
+      }),
+    ]) {
+      tasks = applyTaskCommand(tasks, { type: "task.create", task }).state;
+    }
+
+    const slice = {
+      memories: [mkItem("m1", { content: { a: 2 } })],
+      edges: [mkEdge("e1", "m1", "m2")],
+      intents: [mkIntent("i1")],
+      tasks: [
+        createTask({ id: "t1", intent_id: "i1", action: "x", priority: 0.5 }),
+      ],
+    };
+    const result = importSlice(mem, intents, tasks, slice, {
+      skipExistingIds: false,
+    });
+
+    const m1 = result.memState.items.get("m1")!;
+    expect(m1.content).toEqual({ a: 2 });
+    expect(m1.importance).toBeUndefined();
+    expect(result.memState.edges.get("e1")!.weight).toBeUndefined();
+    expect(result.intentState.intents.get("i1")!.parent_id).toBeUndefined();
+    expect(result.taskState.tasks.get("t1")!.parent_id).toBeUndefined();
+    expect(result.report.updated).toEqual({
+      memories: ["m1"],
+      edges: ["e1"],
+      intents: ["i1"],
+      tasks: ["t1"],
+    });
+  });
+
+  it("skipExistingIds: false still rejects out-of-range scores", () => {
+    const mem = stateWith([mkItem("m1")]);
+    expect(() =>
+      importSlice(
+        mem,
+        createIntentState(),
+        createTaskState(),
+        { ...emptySlice(), memories: [{ ...mkItem("m1"), authority: 3 }] },
+        { skipExistingIds: false },
+      ),
+    ).toThrow(RangeError);
   });
 });

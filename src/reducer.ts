@@ -13,13 +13,13 @@ import {
 } from "./errors.js";
 import { validateScore } from "./helpers.js";
 
-function validateItemScores(item: Partial<MemoryItem>): void {
+export function validateItemScores(item: Partial<MemoryItem>): void {
   validateScore(item.authority, "authority");
   validateScore(item.conviction, "conviction");
   validateScore(item.importance, "importance");
 }
 
-function validateEdgeScores(edge: Partial<Edge>): void {
+export function validateEdgeScores(edge: Partial<Edge>): void {
   validateScore(edge.authority, "authority");
   validateScore(edge.weight, "weight");
 }

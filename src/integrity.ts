@@ -351,6 +351,16 @@ export function getAliases(state: GraphState, itemId: string): MemoryItem[] {
  * Get the full alias group for an item (transitive closure).
  */
 export function getAliasGroup(state: GraphState, itemId: string): MemoryItem[] {
+  // Index active ALIAS edges by source once, instead of rescanning every edge
+  // for each node visited.
+  const aliasTargets = new Map<string, string[]>();
+  for (const edge of state.edges.values()) {
+    if (edge.kind !== "ALIAS" || !edge.active) continue;
+    let list = aliasTargets.get(edge.from);
+    if (!list) aliasTargets.set(edge.from, (list = []));
+    list.push(edge.to);
+  }
+
   const visited = new Set<string>();
   const result: MemoryItem[] = [];
   const queue = [itemId];
@@ -361,13 +371,8 @@ export function getAliasGroup(state: GraphState, itemId: string): MemoryItem[] {
     visited.add(id);
     const item = state.items.get(id);
     if (item) result.push(item);
-    const aliases = getEdges(state, {
-      from: id,
-      kind: "ALIAS",
-      active_only: true,
-    });
-    for (const edge of aliases) {
-      queue.push(edge.to);
+    for (const to of aliasTargets.get(id) ?? []) {
+      queue.push(to);
     }
   }
 

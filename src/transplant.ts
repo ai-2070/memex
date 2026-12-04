@@ -7,16 +7,25 @@ import type {
 } from "./types.js";
 import type { IntentState, Intent, IntentLifecycleEvent } from "./intent.js";
 import type { TaskState, Task, TaskLifecycleEvent } from "./task.js";
-import { getChildren, getEdges, extractTimestamp } from "./query.js";
-import { applyCommandInPlace } from "./reducer.js";
+import { buildChildrenIndex, extractTimestamp } from "./query.js";
+import {
+  applyCommandInPlace,
+  validateEdgeScores,
+  validateItemScores,
+} from "./reducer.js";
 import { applyIntentCommand } from "./intent.js";
 import { applyTaskCommand } from "./task.js";
 
+const MAX_UUIDV7_MS = 2 ** 48 - 1;
+
 /**
  * Build a uuidv7-shaped id from a given ms timestamp + random suffix.
+ * The timestamp is floored and clamped to the 48 bits a UUIDv7 can hold, so a
+ * fractional or out-of-range value never produces a malformed id.
  */
 function uuidFromMs(ms: number): string {
-  const hex = ms.toString(16).padStart(12, "0");
+  const clamped = Math.min(Math.max(Math.floor(ms), 0), MAX_UUIDV7_MS);
+  const hex = clamped.toString(16).padStart(12, "0");
   const rand = uuidv7().replace(/-/g, "");
   return [
     hex.slice(0, 8),
@@ -29,23 +38,30 @@ function uuidFromMs(ms: number): string {
 
 /**
  * Generate a new id 1ms after the original, incrementing until no collision.
- * Accepts an optional created_at timestamp to use when the id is not a valid UUIDv7.
+ * Accepts an optional created_at timestamp to use when the id is not a valid
+ * UUIDv7. Entities that have no timestamp field at all (edges, intents, tasks)
+ * pass `fallbackToNow`, so a non-UUIDv7 id is re-id'd from the current time
+ * instead of aborting the import.
  */
 function reIdFor(
   originalId: string,
   existingIds: Set<string>,
   createdAt?: number,
+  fallbackToNow = false,
 ): string {
   if (createdAt === undefined) {
     try {
       createdAt = extractTimestamp(originalId);
     } catch {
-      throw new Error(
-        `Cannot re-id "${originalId}": provide created_at or use a UUIDv7 id`,
-      );
+      if (!fallbackToNow) {
+        throw new Error(
+          `Cannot re-id "${originalId}": provide created_at or use a UUIDv7 id`,
+        );
+      }
+      createdAt = Date.now();
     }
   }
-  let ms = createdAt;
+  let ms = Math.floor(createdAt);
   ms += 1;
   let newId = uuidFromMs(ms);
   while (existingIds.has(newId)) {
@@ -106,12 +122,16 @@ export function exportSlice(
     }
   }
 
-  // walk children down-graph
+  // walk children down-graph. Start from the requested anchors, not the set
+  // the parent walk expanded: otherwise every descendant of every ancestor
+  // (siblings, cousins, ...) would be pulled in. The children index is built
+  // once so the walk is O(items + visited) rather than O(visited x items).
   if (opts.include_children) {
-    const queue = [...memoryIds];
+    const childrenIndex = buildChildrenIndex(memState);
+    const queue = [...new Set(opts.memory_ids ?? [])];
     while (queue.length > 0) {
       const id = queue.pop()!;
-      const children = getChildren(memState, id);
+      const children = childrenIndex.get(id) ?? [];
       for (const child of children) {
         if (!memoryIds.has(child.id)) {
           memoryIds.add(child.id);
@@ -121,36 +141,32 @@ export function exportSlice(
     }
   }
 
-  // walk aliases
+  // walk aliases (both directions). The endpoint -> active ALIAS edges index
+  // is built once instead of rescanning every edge per visited node.
   if (opts.include_aliases) {
+    const aliasEdgesByEndpoint = new Map<string, Edge[]>();
+    for (const edge of memState.edges.values()) {
+      if (edge.kind !== "ALIAS" || !edge.active) continue;
+      for (const endpoint of edge.from === edge.to
+        ? [edge.from]
+        : [edge.from, edge.to]) {
+        let list = aliasEdgesByEndpoint.get(endpoint);
+        if (!list) aliasEdgesByEndpoint.set(endpoint, (list = []));
+        list.push(edge);
+      }
+    }
     const queue = [...memoryIds];
     const visited = new Set<string>();
     while (queue.length > 0) {
       const id = queue.pop()!;
       if (visited.has(id)) continue;
       visited.add(id);
-      const forwardAliases = getEdges(memState, {
-        from: id,
-        kind: "ALIAS",
-        active_only: true,
-      });
-      for (const edge of forwardAliases) {
+      for (const edge of aliasEdgesByEndpoint.get(id) ?? []) {
         edgeIds.add(edge.edge_id);
-        if (!memoryIds.has(edge.to)) {
-          memoryIds.add(edge.to);
-          queue.push(edge.to);
-        }
-      }
-      const reverseAliases = getEdges(memState, {
-        to: id,
-        kind: "ALIAS",
-        active_only: true,
-      });
-      for (const edge of reverseAliases) {
-        edgeIds.add(edge.edge_id);
-        if (!memoryIds.has(edge.from)) {
-          memoryIds.add(edge.from);
-          queue.push(edge.from);
+        const other = edge.from === id ? edge.to : edge.from;
+        if (!memoryIds.has(other)) {
+          memoryIds.add(other);
+          queue.push(other);
         }
       }
     }
@@ -310,6 +326,28 @@ function shallowEqual(
   return true;
 }
 
+/**
+ * A slice may list the same id more than once. Only the first copy is
+ * imported; later copies are reported as skipped when identical to the first
+ * and as conflicts when they differ. Returns true when `id` was already seen.
+ */
+function isRepeatInSlice<T>(
+  seen: Map<string, T>,
+  id: string,
+  entity: T,
+  skipped: string[],
+  conflicts: string[],
+): boolean {
+  const first = seen.get(id);
+  if (first === undefined) {
+    seen.set(id, entity);
+    return false;
+  }
+  if (shallowEqual(first as any, entity as any)) skipped.push(id);
+  else conflicts.push(id);
+  return true;
+}
+
 function rewriteId(id: string, idMap: Map<string, string>): string {
   return idMap.get(id) ?? id;
 }
@@ -372,6 +410,7 @@ export function importSlice(
   // parent id because the map isn't yet populated when the child is processed.
   if (skipExisting && shallowCompare && doReId) {
     for (const item of slice.memories) {
+      if (memIdMap.has(item.id)) continue; // repeated id: first copy wins
       const existing = memState.items.get(item.id);
       if (existing && !shallowEqual(existing as any, item as any)) {
         const newId = reIdFor(item.id, allMemIds, item.created_at);
@@ -382,7 +421,18 @@ export function importSlice(
   }
 
   // --- import memories ---
+  const seenMems = new Map<string, MemoryItem>();
   for (const item of slice.memories) {
+    if (
+      isRepeatInSlice(
+        seenMems,
+        item.id,
+        item,
+        report.skipped.memories,
+        report.conflicts.memories,
+      )
+    )
+      continue;
     const existing = items.get(item.id);
     if (existing) {
       if (skipExisting) {
@@ -407,14 +457,15 @@ export function importSlice(
         }
         continue;
       }
-      // skipExisting is false — update existing item
-      const { id: _id, ...rest } = item;
-      applyCommandInPlace(items, edges, {
-        type: "memory.update",
-        item_id: item.id,
-        partial: { ...rest, parents: rewriteIds(item.parents, memIdMap) },
-        author: item.author,
-      });
+      // skipExisting is false — the incoming copy replaces the existing item.
+      // A memory.update would merge, keeping content/meta keys and optional
+      // fields the incoming copy no longer has.
+      const replacement: MemoryItem = {
+        ...item,
+        parents: rewriteIds(item.parents, memIdMap),
+      };
+      validateItemScores(replacement);
+      items.set(item.id, replacement);
       report.updated.memories.push(item.id);
       continue;
     }
@@ -434,13 +485,24 @@ export function importSlice(
   const allEdgeIds = new Set(edges.keys());
 
   // --- import edges ---
+  const seenEdges = new Map<string, Edge>();
   for (const edge of slice.edges) {
+    if (
+      isRepeatInSlice(
+        seenEdges,
+        edge.edge_id,
+        edge,
+        report.skipped.edges,
+        report.conflicts.edges,
+      )
+    )
+      continue;
     const existing = edges.get(edge.edge_id);
     if (existing) {
       if (skipExisting) {
         if (shallowCompare && !shallowEqual(existing as any, edge as any)) {
           if (doReId) {
-            const newId = reIdFor(edge.edge_id, allEdgeIds);
+            const newId = reIdFor(edge.edge_id, allEdgeIds, undefined, true);
             allEdgeIds.add(newId);
             const remapped: Edge = {
               ...edge,
@@ -456,19 +518,35 @@ export function importSlice(
           } else {
             report.conflicts.edges.push(edge.edge_id);
           }
+        } else if (memIdMap.has(edge.from) || memIdMap.has(edge.to)) {
+          // The destination already holds this exact edge, but it connects
+          // the destination's items. An endpoint of the slice's copy was
+          // re-id'd, so the re-id'd item needs its own copy of the edge.
+          const newId = reIdFor(edge.edge_id, allEdgeIds, undefined, true);
+          allEdgeIds.add(newId);
+          applyCommandInPlace(items, edges, {
+            type: "edge.create",
+            edge: {
+              ...edge,
+              edge_id: newId,
+              from: rewriteId(edge.from, memIdMap),
+              to: rewriteId(edge.to, memIdMap),
+            },
+          });
+          report.created.edges.push(newId);
         } else {
           report.skipped.edges.push(edge.edge_id);
         }
         continue;
       }
-      // skipExisting is false — update existing edge
-      const { edge_id: _eid, from: _from, to: _to, ...edgeRest } = edge;
-      applyCommandInPlace(items, edges, {
-        type: "edge.update",
-        edge_id: edge.edge_id,
-        partial: edgeRest,
-        author: edge.author,
-      });
+      // skipExisting is false — the incoming copy replaces the existing edge.
+      const replacement: Edge = {
+        ...edge,
+        from: rewriteId(edge.from, memIdMap),
+        to: rewriteId(edge.to, memIdMap),
+      };
+      validateEdgeScores(replacement);
+      edges.set(edge.edge_id, replacement);
       report.updated.edges.push(edge.edge_id);
       continue;
     }
@@ -490,9 +568,10 @@ export function importSlice(
   // intent.parent_id references remap correctly regardless of slice ordering.
   if (skipExisting && shallowCompare && doReId) {
     for (const intent of slice.intents) {
+      if (intentIdMap.has(intent.id)) continue; // repeated id: first copy wins
       const existing = currentIntent.intents.get(intent.id);
       if (existing && !shallowEqual(existing as any, intent as any)) {
-        const newId = reIdFor(intent.id, allIntentIds);
+        const newId = reIdFor(intent.id, allIntentIds, undefined, true);
         allIntentIds.add(newId);
         intentIdMap.set(intent.id, newId);
       }
@@ -500,7 +579,18 @@ export function importSlice(
   }
 
   // --- import intents ---
+  const seenIntents = new Map<string, Intent>();
   for (const intent of slice.intents) {
+    if (
+      isRepeatInSlice(
+        seenIntents,
+        intent.id,
+        intent,
+        report.skipped.intents,
+        report.conflicts.intents,
+      )
+    )
+      continue;
     const existing = currentIntent.intents.get(intent.id);
     if (existing) {
       if (skipExisting) {
@@ -529,21 +619,21 @@ export function importSlice(
         }
         continue;
       }
-      // skipExisting is false — update existing intent
-      const { id: _iid, status: _istatus, ...intentRest } = intent;
-      const result = applyIntentCommand(currentIntent, {
-        type: "intent.update",
-        intent_id: intent.id,
-        partial: {
-          ...intentRest,
-          parent_id: intent.parent_id
-            ? rewriteId(intent.parent_id, intentIdMap)
-            : undefined,
-          root_memory_ids: rewriteIds(intent.root_memory_ids, memIdMap),
-        },
-        author: intent.owner,
-      });
-      currentIntent = result.state;
+      // skipExisting is false — the incoming copy replaces the existing
+      // intent. intent.update would merge and could never clear parent_id.
+      const replacement: Intent = { ...intent };
+      if (intent.parent_id) {
+        replacement.parent_id = rewriteId(intent.parent_id, intentIdMap);
+      }
+      if (intent.root_memory_ids) {
+        replacement.root_memory_ids = rewriteIds(
+          intent.root_memory_ids,
+          memIdMap,
+        );
+      }
+      const intents = new Map(currentIntent.intents);
+      intents.set(intent.id, replacement);
+      currentIntent = { ...currentIntent, intents };
       report.updated.intents.push(intent.id);
       continue;
     }
@@ -567,9 +657,10 @@ export function importSlice(
   // remap correctly regardless of slice ordering.
   if (skipExisting && shallowCompare && doReId) {
     for (const task of slice.tasks) {
+      if (taskIdMap.has(task.id)) continue; // repeated id: first copy wins
       const existing = currentTask.tasks.get(task.id);
       if (existing && !shallowEqual(existing as any, task as any)) {
-        const newId = reIdFor(task.id, allTaskIds);
+        const newId = reIdFor(task.id, allTaskIds, undefined, true);
         allTaskIds.add(newId);
         taskIdMap.set(task.id, newId);
       }
@@ -577,7 +668,18 @@ export function importSlice(
   }
 
   // --- import tasks ---
+  const seenTasks = new Map<string, Task>();
   for (const task of slice.tasks) {
+    if (
+      isRepeatInSlice(
+        seenTasks,
+        task.id,
+        task,
+        report.skipped.tasks,
+        report.conflicts.tasks,
+      )
+    )
+      continue;
     const existing = currentTask.tasks.get(task.id);
     if (existing) {
       if (skipExisting) {
@@ -608,23 +710,30 @@ export function importSlice(
         }
         continue;
       }
-      // skipExisting is false — update existing task
-      const { id: _tid, status: _tstatus, ...taskRest } = task;
-      const result = applyTaskCommand(currentTask, {
-        type: "task.update",
-        task_id: task.id,
-        partial: {
-          ...taskRest,
-          intent_id: rewriteId(task.intent_id, intentIdMap),
-          parent_id: task.parent_id
-            ? rewriteId(task.parent_id, taskIdMap)
-            : undefined,
-          input_memory_ids: rewriteIds(task.input_memory_ids, memIdMap),
-          output_memory_ids: rewriteIds(task.output_memory_ids, memIdMap),
-        },
-        author: task.agent_id ?? "system:import",
-      });
-      currentTask = result.state;
+      // skipExisting is false — the incoming copy replaces the existing
+      // task. task.update would merge and could never clear parent_id.
+      const replacement: Task = {
+        ...task,
+        intent_id: rewriteId(task.intent_id, intentIdMap),
+      };
+      if (task.parent_id) {
+        replacement.parent_id = rewriteId(task.parent_id, taskIdMap);
+      }
+      if (task.input_memory_ids) {
+        replacement.input_memory_ids = rewriteIds(
+          task.input_memory_ids,
+          memIdMap,
+        );
+      }
+      if (task.output_memory_ids) {
+        replacement.output_memory_ids = rewriteIds(
+          task.output_memory_ids,
+          memIdMap,
+        );
+      }
+      const tasks = new Map(currentTask.tasks);
+      tasks.set(task.id, replacement);
+      currentTask = { ...currentTask, tasks };
       report.updated.tasks.push(task.id);
       continue;
     }
