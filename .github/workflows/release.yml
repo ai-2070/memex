@@ -3,6 +3,8 @@ name: Release to npm
 on:
   release:
     types: [published]
+  # Re-run a publish from an existing tag: gh workflow run release.yml --ref <tag>
+  workflow_dispatch:
 
 jobs:
   release:
@@ -29,7 +31,7 @@ jobs:
       - name: Build
         run: npm run build
 
+      # Authenticates with npm trusted publishing (OIDC via id-token: write);
+      # no npm token is stored in the repo. Provenance is attached automatically.
       - name: Publish to npm
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
