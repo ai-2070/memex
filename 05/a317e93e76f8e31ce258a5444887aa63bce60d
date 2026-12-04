@@ -1,0 +1,27 @@
+tests/bugfix-review.test.ts
+  s_9323a5d1d48c1a::t_4a553ab63c29ab 18-23
+  s_9323a5d1d48c1a::t_dbd10c679db4a4 1-17,24-78
+src/schemas.ts
+  s_9323a5d1d48c1a::t_8af21c2d5fa8a5 461
+src/task.ts
+  s_9323a5d1d48c1a::t_4a553ab63c29ab 8
+  s_9323a5d1d48c1a::t_8af21c2d5fa8a5 24-26,195-198,205-206,208,238,240,270,272,275
+API.md
+  s_9323a5d1d48c1a::t_b02c03e666b5a8 983
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "05a317e93e76f8e31ce258a5444887aa63bce60d",
+  "prompts": {},
+  "sessions": {
+    "s_9323a5d1d48c1a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9725214e-5e0e-410c-9c93-1504adaa9623",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
