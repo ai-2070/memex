@@ -980,7 +980,7 @@ const { state, events } = applyTaskCommand(state, { type: "task.create", task })
 | `task.fail` | running | failed | `task.failed` |
 | `task.cancel` | pending, running, failed | cancelled | `task.cancelled` |
 
-`task.start` increments `attempt` and optionally sets `agent_id`. `task.fail` → `task.start` is a retry. Invalid transitions throw `InvalidTaskTransitionError`.
+`task.start` increments `attempt`, optionally sets `agent_id`, and clears `error` and `retryable` from the previous attempt. `task.fail` → `task.start` is a retry, unless the failure was recorded with `retryable: false`, which makes it permanent. `task.complete` also clears `error`. Invalid transitions throw `InvalidTaskTransitionError`.
 
 All lifecycle events have `namespace: "task"`.
 

@@ -5,11 +5,7 @@ import { uuidv7 } from "uuidv7";
 // ---------------------------------------------------------------------------
 
 export type TaskStatus =
-  | "pending"
-  | "running"
-  | "completed"
-  | "failed"
-  | "cancelled";
+  "pending" | "running" | "completed" | "failed" | "cancelled";
 
 export interface Task {
   id: string;
@@ -25,6 +21,9 @@ export interface Task {
   context?: Record<string, unknown>;
   result?: Record<string, unknown>;
   error?: string;
+  // Set by task.fail. When false the failure is permanent and task.start
+  // refuses to restart the task. Cleared when the task starts again.
+  retryable?: boolean;
 
   input_memory_ids?: string[];
   output_memory_ids?: string[];
@@ -193,15 +192,20 @@ export function applyTaskCommand(
     case "task.start": {
       const existing = state.tasks.get(cmd.task_id);
       if (!existing) throw new TaskNotFoundError(cmd.task_id);
-      if (existing.status !== "pending" && existing.status !== "failed") {
+      if (
+        (existing.status !== "pending" && existing.status !== "failed") ||
+        (existing.status === "failed" && existing.retryable === false)
+      ) {
         throw new InvalidTaskTransitionError(
           cmd.task_id,
           existing.status,
           "running",
         );
       }
+      // A fresh attempt drops the previous failure's error and retry flag.
+      const { error: _error, retryable: _retryable, ...rest } = existing;
       const updated: Task = {
-        ...existing,
+        ...rest,
         status: "running",
         agent_id: cmd.agent_id ?? existing.agent_id,
         attempt: (existing.attempt ?? 0) + 1,
@@ -231,8 +235,9 @@ export function applyTaskCommand(
           "completed",
         );
       }
+      const { error: _error, retryable: _retryable, ...rest } = existing;
       const updated: Task = {
-        ...existing,
+        ...rest,
         status: "completed",
         result: cmd.result ?? existing.result,
         output_memory_ids: cmd.output_memory_ids ?? existing.output_memory_ids,
@@ -262,10 +267,12 @@ export function applyTaskCommand(
           "failed",
         );
       }
+      const { retryable: _retryable, ...rest } = existing;
       const updated: Task = {
-        ...existing,
+        ...rest,
         status: "failed",
         error: cmd.error,
+        ...(cmd.retryable !== undefined ? { retryable: cmd.retryable } : {}),
       };
       const tasks = new Map(state.tasks);
       tasks.set(cmd.task_id, updated);
