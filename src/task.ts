@@ -317,6 +317,11 @@ export function applyTaskCommand(
         ],
       };
     }
+
+    default:
+      throw new Error(
+        `Unknown task command type: ${JSON.stringify((cmd as { type?: unknown }).type)}`,
+      );
   }
 }
 

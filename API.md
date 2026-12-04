@@ -32,6 +32,8 @@ interface MemoryItem {
 }
 ```
 
+`authority`, `conviction` and `importance` (and an edge's `authority` and `weight`) must be in 0..1. `createMemoryItem`, `createEdge`, and the `memory.create` / `memory.update` / `edge.create` / `edge.update` commands throw `RangeError` for values outside that range, including `NaN`.
+
 **`kind`** — what the item is:
 
 | Kind | Meaning |
@@ -285,7 +287,7 @@ Used in both filters (exclude decayed items) and scoring (decay-adjusted ranking
 
 ```ts
 interface DecayConfig {
-  rate: number;                  // 0..1 — how much to decay per interval
+  rate: number;                  // 0..1 — how much to decay per interval (outside 0..1 throws RangeError)
   interval: "hour" | "day" | "week";
   type: "exponential" | "linear" | "step";
 }

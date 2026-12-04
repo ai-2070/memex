@@ -1,8 +1,12 @@
 import { uuidv7, UUID } from "uuidv7";
 import type { MemoryItem, Edge, EventEnvelope, Namespace } from "./types.js";
 
-function validateScore(value: number | undefined, name: string): void {
-  if (value !== undefined && (value < 0 || value > 1)) {
+/**
+ * Throw a RangeError unless `value` is undefined or a number in [0, 1].
+ * NaN is rejected (a plain range comparison would let it through).
+ */
+export function validateScore(value: number | undefined, name: string): void {
+  if (value !== undefined && !(value >= 0 && value <= 1)) {
     throw new RangeError(`${name} must be between 0 and 1, got ${value}`);
   }
 }

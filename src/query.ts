@@ -266,6 +266,11 @@ function computeDecayMultiplier(
   item: MemoryItem,
   decay: import("./types.js").DecayConfig,
 ): number {
+  if (!(decay.rate >= 0 && decay.rate <= 1)) {
+    throw new RangeError(
+      `Decay rate must be between 0 and 1, got ${decay.rate}`,
+    );
+  }
   const ageMs = Date.now() - itemTimestamp(item);
   if (ageMs <= 0) return 1; // future item (clock skew) — no decay
   const intervalMs = INTERVAL_MS[decay.interval];

@@ -256,6 +256,11 @@ export function applyIntentCommand(
         cmd.type,
         "intent.resumed",
       );
+
+    default:
+      throw new Error(
+        `Unknown intent command type: ${JSON.stringify((cmd as { type?: unknown }).type)}`,
+      );
   }
 }
 

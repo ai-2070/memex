@@ -7,9 +7,12 @@ import {
 } from "../src/task.js";
 import type { TaskCommand, TaskState } from "../src/task.js";
 import { createGraphState } from "../src/graph.js";
-import { createMemoryItem } from "../src/helpers.js";
+import { createEdge, createMemoryItem } from "../src/helpers.js";
 import { applyCommand } from "../src/reducer.js";
 import { markContradiction } from "../src/integrity.js";
+import { getScoredItems } from "../src/query.js";
+import { replayCommands } from "../src/replay.js";
+import { applyIntentCommand, createIntentState } from "../src/intent.js";
 import {
   filterContradictions,
   getSupportTree,
@@ -17,6 +20,7 @@ import {
 } from "../src/retrieval.js";
 import type {
   GraphState,
+  MemoryCommand,
   MemoryItem,
   ScoredItem,
   SupportNode,
@@ -202,5 +206,137 @@ describe("bugfix-review: getSupportTree shared ancestors", () => {
       id: "x",
       parents: [{ id: "y", parents: [{ id: "x", parents: [] }] }],
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Score validation, unknown commands, decay rate
+// ---------------------------------------------------------------------------
+
+describe("bugfix-review: score validation", () => {
+  const base = {
+    scope: "test",
+    kind: "observation" as const,
+    content: {},
+    author: "agent:a",
+    source_kind: "observed" as const,
+    authority: 0.5,
+  };
+
+  it("createMemoryItem and createEdge reject NaN scores", () => {
+    expect(() => createMemoryItem({ ...base, authority: NaN })).toThrow(
+      RangeError,
+    );
+    expect(() => createMemoryItem({ ...base, importance: NaN })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      createEdge({
+        from: "a",
+        to: "b",
+        kind: "SUPPORTS",
+        author: "x",
+        source_kind: "observed",
+        authority: 0.5,
+        weight: NaN,
+      }),
+    ).toThrow(RangeError);
+  });
+
+  it("applyCommand rejects out-of-range scores without mutating state", () => {
+    const state = stateWith([mkItem("a"), mkItem("b")]);
+    const withEdge = applyCommand(state, {
+      type: "edge.create",
+      edge: createEdge({
+        edge_id: "e1",
+        from: "a",
+        to: "b",
+        kind: "SUPPORTS",
+        author: "x",
+        source_kind: "observed",
+        authority: 0.5,
+      }),
+    }).state;
+
+    const bad: MemoryCommand[] = [
+      {
+        type: "memory.create",
+        item: { ...mkItem("c"), authority: 5 },
+      },
+      {
+        type: "memory.update",
+        item_id: "a",
+        partial: { authority: 5 },
+        author: "x",
+      },
+      {
+        type: "memory.update",
+        item_id: "a",
+        partial: { conviction: NaN },
+        author: "x",
+      },
+      {
+        type: "edge.create",
+        edge: { ...withEdge.edges.get("e1")!, edge_id: "e2", weight: -1 },
+      },
+      {
+        type: "edge.update",
+        edge_id: "e1",
+        partial: { authority: 2 },
+        author: "x",
+      },
+    ];
+    for (const cmd of bad) {
+      expect(() => applyCommand(withEdge, cmd)).toThrow(RangeError);
+    }
+    expect(withEdge.items.get("a")!.authority).toBe(0.5);
+    expect(withEdge.items.has("c")).toBe(false);
+    expect(withEdge.edges.has("e2")).toBe(false);
+  });
+});
+
+describe("bugfix-review: unknown command types", () => {
+  it("applyCommand throws a descriptive error", () => {
+    expect(() =>
+      applyCommand(createGraphState(), {
+        type: "bogus",
+      } as unknown as MemoryCommand),
+    ).toThrow(/Unknown memory command type: "bogus"/);
+  });
+
+  it("replay reports the real reason for a foreign command", () => {
+    const { skipped, state } = replayCommands([
+      { type: "memory.create", item: mkItem("a") },
+      { type: "intent.create" } as unknown as MemoryCommand,
+    ]);
+    expect(state.items.has("a")).toBe(true);
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0].error.message).toMatch(/Unknown memory command type/);
+  });
+
+  it("intent and task reducers throw on unknown types", () => {
+    expect(() =>
+      applyIntentCommand(createIntentState(), {
+        type: "bogus",
+      } as never),
+    ).toThrow(/Unknown intent command type/);
+    expect(() =>
+      applyTaskCommand(createTaskState(), { type: "bogus" } as never),
+    ).toThrow(/Unknown task command type/);
+  });
+});
+
+describe("bugfix-review: decay rate validation", () => {
+  it("rejects a decay rate outside [0, 1] instead of producing NaN", () => {
+    const old = Date.now() - 10 * 86_400_000;
+    const state = stateWith([mkItem("a", { created_at: old })]);
+    for (const rate of [1.5, -0.1, NaN]) {
+      expect(() =>
+        getScoredItems(state, {
+          authority: 1,
+          decay: { rate, interval: "day", type: "exponential" },
+        }),
+      ).toThrow(RangeError);
+    }
   });
 });
